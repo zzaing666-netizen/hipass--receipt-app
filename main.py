@@ -6,12 +6,13 @@ import fitz
 import cv2
 import numpy as np
 import pytesseract
-from PIL import Image
+from PIL import Image, ImageOps
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title='봉봉 영수증 정리')
 BASE = Path(__file__).resolve().parent
@@ -51,10 +52,11 @@ def extract_pdf(data: bytes):
     return receipts
 
 
-def make_pdf(items):
-    out=fitz.open(); fontfile=str(BASE/'static'/'Lato-Light.ttf')
+def make_pdf(items, landscape=False):
+    out=fitz.open(); fontfile=str(BASE/'static'/'Lato-Light.ttf'); font=fitz.Font(fontfile=fontfile)
     for start in range(0,len(items),6):
-        W=210*72/25.4; H=297*72/25.4
+        # 식대는 A4 가로, 하이패스와 주유는 A4 세로
+        W,H=(297*72/25.4,210*72/25.4) if landscape else (210*72/25.4,297*72/25.4)
         page=out.new_page(width=W,height=H); left=5*72/25.4; top=left
         cw=(W-2*left)/3; ch=(H-2*top)/2; count=min(6,len(items)-start)
         for j in range(count):
@@ -62,7 +64,7 @@ def make_pdf(items):
             page.draw_rect(fitz.Rect(x,y,x+cw,y+ch),width=.55,color=(0,0,0))
             page.draw_line((x,y+24),(x+cw,y+24),width=.55,color=(0,0,0))
             item=items[start+j]; label=f"{item['dt'].month}/{item['dt'].day}"
-            font=fitz.Font(fontfile=fontfile); tw=font.text_length(label,fontsize=11)
+            tw=font.text_length(label,fontsize=11)
             page.insert_text((x+(cw-tw)/2,y+16),label,fontname='DateLight',fontfile=fontfile,fontsize=11,color=(0,0,0))
             box=fitz.Rect(x+5,y+29,x+cw-5,y+ch-5)
             page.insert_image(box,stream=item['png'],keep_proportion=True)
@@ -105,7 +107,8 @@ def crop_receipt(image_bytes):
         width=max(np.linalg.norm(br-bl),np.linalg.norm(tr-tl)); height=max(np.linalg.norm(tr-br),np.linalg.norm(tl-bl))
         dst=np.array([[0,0],[width-1,0],[width-1,height-1],[0,height-1]],dtype='float32')
         M=cv2.getPerspectiveTransform(ordered,dst); small=cv2.warpPerspective(small,M,(int(width),int(height)))
-    ok,encoded=cv2.imencode('.jpg',small,[int(cv2.IMWRITE_JPEG_QUALITY),94])
+    # 출력용 이미지는 JPEG로 보관해 PNG보다 PDF 생성·전송 부담을 줄입니다.
+    ok,encoded=cv2.imencode('.jpg',small,[int(cv2.IMWRITE_JPEG_QUALITY),88])
     if not ok: raise ValueError('영수증 이미지를 변환하지 못했습니다.')
     return encoded.tobytes()
 
@@ -113,13 +116,15 @@ def crop_receipt(image_bytes):
 def image_to_receipt(data, filename):
     cropped=crop_receipt(data)
     pil=Image.open(io.BytesIO(cropped)).convert('RGB')
-    # 한글/영문 숫자 혼합 OCR. 날짜를 못 찾으면 사용자가 직접 수정.
-    text=pytesseract.image_to_string(pil,lang='kor+eng',config='--psm 6')
-    dt=parse_date(text)
-    if dt is None:
-        dt=date.today()
-    png_io=io.BytesIO(); pil.save(png_io,format='PNG')
-    return {'dt':datetime(dt.year,dt.month,dt.day),'png':png_io.getvalue(),'filename':filename,'recognized':parse_date(text) is not None}
+    # OCR은 출력 원본보다 작은 회색조 이미지로 실행해 인식 시간을 줄입니다.
+    ocr=ImageOps.grayscale(pil)
+    ocr.thumbnail((900,900),Image.Resampling.LANCZOS)
+    config='--oem 1 --psm 6 -c tessedit_char_whitelist=0123456789년월일./-:'
+    text=pytesseract.image_to_string(ocr,lang='kor+eng',config=config)
+    found=parse_date(text)
+    dt=found or date.today()
+    jpg_io=io.BytesIO(); pil.save(jpg_io,format='JPEG',quality=88,optimize=False)
+    return {'dt':datetime(dt.year,dt.month,dt.day),'png':jpg_io.getvalue(),'filename':filename,'recognized':found is not None}
 
 
 def pdf_to_receipts(data, filename):
@@ -150,7 +155,8 @@ async def upload(files: list[UploadFile] = File(...)):
 @app.get('/api/pdf/{job}')
 async def pdf(job:str):
     if job not in JOBS: raise HTTPException(404,'작업이 만료되었거나 없습니다.')
-    return Response(make_pdf(JOBS[job]),media_type='application/pdf',headers={'Content-Disposition':'attachment; filename="hipass_receipts.pdf"'})
+    pdf_bytes=await run_in_threadpool(make_pdf,JOBS[job])
+    return Response(pdf_bytes,media_type='application/pdf',headers={'Content-Disposition':'attachment; filename="hipass_receipts.pdf"'})
 
 @app.post('/api/expense/upload')
 async def expense_upload(category: str = Form(...), files: list[UploadFile] = File(...)):
@@ -165,7 +171,7 @@ async def expense_upload(category: str = Form(...), files: list[UploadFile] = Fi
       except Exception as e: errors.append(f'{f.filename}: {e}')
     if not items: raise HTTPException(422,detail='\n'.join(errors) or '영수증을 읽지 못했습니다.')
     job=uuid.uuid4().hex; EXPENSE_JOBS[job]={'category':category,'items':items}
-    return {'job':job,'count':len(items),'receipts':[{'index':i,'date':x['dt'].strftime('%Y-%m-%d'),'recognized':x['recognized'],'preview':'data:image/png;base64,'+base64.b64encode(x['png']).decode()} for i,x in enumerate(items)],'errors':errors}
+    return {'job':job,'count':len(items),'receipts':[{'index':i,'date':x['dt'].strftime('%Y-%m-%d'),'recognized':x['recognized'],'preview':'data:image/jpeg;base64,'+base64.b64encode(x['png']).decode()} for i,x in enumerate(items)],'errors':errors}
 
 @app.post('/api/expense/date/{job}/{index}')
 async def expense_date(job:str,index:int,payload:dict):
@@ -186,8 +192,11 @@ async def expense_pdf(job:str):
     if job not in EXPENSE_JOBS: raise HTTPException(404,'작업이 만료되었거나 없습니다.')
     items=sorted(EXPENSE_JOBS[job]['items'],key=lambda x:x['dt'])
     if not items: raise HTTPException(422,'영수증을 한 장 이상 추가해 주세요.')
-    name='meal_receipts.pdf' if EXPENSE_JOBS[job]['category']=='meal' else 'fuel_receipts.pdf'
-    return Response(make_pdf(items),media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{name}"'})
+    category=EXPENSE_JOBS[job]['category']
+    name='meal_receipts.pdf' if category=='meal' else 'fuel_receipts.pdf'
+    # 큰 이미지 삽입 및 PDF 직렬화는 별도 스레드에서 처리해 서버 응답을 막지 않습니다.
+    pdf_bytes=await run_in_threadpool(make_pdf,items,category=='meal')
+    return Response(pdf_bytes,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{name}"'})
 
 @app.get('/health')
 async def health(): return {'ok':True}
