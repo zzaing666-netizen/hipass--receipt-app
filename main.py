@@ -37,13 +37,15 @@ def extract_pdf(data: bytes):
           amount=int(am.group(1).replace(',','')) if am else 0
           crop=fitz.Rect(r.x0+1,r.y0+1,r.x1-1,r.y1-1)
           pix=page.get_pixmap(matrix=fitz.Matrix(3,3),clip=crop,alpha=False)
-          receipts.append({'dt':dt,'amount':amount,'png':pix.tobytes('png')})
+          receipts.append({'dt':dt,'amount':amount,'png':pix.tobytes('png'),'page_width':page.rect.width,'page_height':page.rect.height})
     return receipts
 
 def make_pdf(items):
-    out=fitz.open(); W=148*72/25.4; H=224*72/25.4
+    out=fitz.open()
     fontfile=str(BASE/'static'/'Lato-Light.ttf')
     for start in range(0,len(items),6):
+      # 결과 페이지 크기는 해당 묶음의 첫 영수증이 들어 있던 원본 PDF 페이지 크기를 따릅니다.
+      W=items[start]['page_width']; H=items[start]['page_height']
       page=out.new_page(width=W,height=H); left=0; top=0; cw=W/3; ch=H/2
       count=min(6,len(items)-start)
       for j in range(count):
