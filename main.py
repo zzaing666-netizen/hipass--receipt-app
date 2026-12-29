@@ -57,7 +57,7 @@ def make_pdf(items):
             font=fitz.Font(fontfile=fontfile); tw=font.text_length(label,fontsize=11)
             page.insert_text((x+(cw-tw)/2,y+16),label,fontname='DateLight',fontfile=fontfile,fontsize=11,color=(0,0,0))
             box=fitz.Rect(x+5,y+29,x+cw-5,y+ch-5)
-        page.insert_image(box,stream=item['png'],keep_proportion=True)
+            page.insert_image(box,stream=item['png'],keep_proportion=True)
     return out.tobytes(deflate=True)
 
 @app.get('/', response_class=HTMLResponse)
