@@ -1,20 +1,31 @@
-import re, io, uuid
-from datetime import datetime
+import re, io, uuid, base64
+from datetime import datetime, date
 from pathlib import Path
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import HTMLResponse, Response, JSONResponse
+
+import fitz
+import cv2
+import numpy as np
+import pytesseract
+from PIL import Image
+from fastapi import FastAPI, UploadFile, File, HTTPException, Form
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
-import fitz
 
-app = FastAPI(title='봉봉하이패스')
+app = FastAPI(title='봉봉 영수증 정리')
 BASE = Path(__file__).resolve().parent
 app.mount('/static', StaticFiles(directory=BASE/'static'), name='static')
 templates = Jinja2Templates(directory=BASE/'templates')
-DATE = re.compile(r'(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일\s*(\d{1,2})\s*시\s*(\d{1,2})\s*분')
+DATE = re.compile(r'(20\d{2})\s*[.년/\-]\s*(\d{1,2})\s*[.월/\-]\s*(\d{1,2})')
+DATE_KR = re.compile(r'(20\d{2})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일')
+DATE_SHORT = re.compile(r'(?<!\d)(\d{2})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})(?!\d)')
+TIME = re.compile(r'(\d{1,2})\s*[:시]\s*(\d{2})')
 AMOUNT = re.compile(r'([\d,]+)\s*원\s*\(\s*카드\s*\)')
 JOBS = {}
+EXPENSE_JOBS = {}
+
+# 기존 하이패스 PDF 추출 기능
 
 def extract_pdf(data: bytes):
     receipts=[]
@@ -28,10 +39,9 @@ def extract_pdf(data: bytes):
           if 120 < r.width < 220 and 180 < r.height < 290 and r.height > r.width:
             if not any(abs(r.x0-q.x0)<2 and abs(r.y0-q.y0)<2 for q in rects): rects.append(r)
         if not rects:
-          # PDF 내부 텍스트에서 영수증 날짜가 안 잡히면 이미지/OCR형식일 수 있음
-          raise ValueError('영수증 테두리를 찾지 못했습니다. 현재는 텍스트가 포함된 하이패스 홈페이지 PDF를 지원합니다.')
+          raise ValueError('영수증 테두리를 찾지 못했습니다. 텍스트가 포함된 하이패스 홈페이지 PDF인지 확인해 주세요.')
         for r in rects:
-          txt=page.get_text('text', clip=r); m=DATE.search(txt)
+          txt=page.get_text('text', clip=r); m=DATE_KR.search(txt) or DATE.search(txt)
           if not m: continue
           dt=datetime(*map(int,m.groups())); am=AMOUNT.search(txt)
           amount=int(am.group(1).replace(',','')) if am else 0
@@ -40,17 +50,15 @@ def extract_pdf(data: bytes):
           receipts.append({'dt':dt,'amount':amount,'png':pix.tobytes('png'),'page_width':page.rect.width,'page_height':page.rect.height})
     return receipts
 
+
 def make_pdf(items):
-    out=fitz.open()
-    fontfile=str(BASE/'static'/'Lato-Light.ttf')
+    out=fitz.open(); fontfile=str(BASE/'static'/'Lato-Light.ttf')
     for start in range(0,len(items),6):
-        # A4 용지, 사방 5mm 여백
         W=210*72/25.4; H=297*72/25.4
-        page=out.new_page(width=W,height=H); left=5*72/25.4; top=left; cw=(W-2*left)/3; ch=(H-2*top)/2
-        count=min(6,len(items)-start)
+        page=out.new_page(width=W,height=H); left=5*72/25.4; top=left
+        cw=(W-2*left)/3; ch=(H-2*top)/2; count=min(6,len(items)-start)
         for j in range(count):
             row,col=divmod(j,3); x=left+col*cw; y=top+row*ch
-            # 빈 셀은 생성하지 않고 실제 영수증이 있는 셀만 표시
             page.draw_rect(fitz.Rect(x,y,x+cw,y+ch),width=.55,color=(0,0,0))
             page.draw_line((x,y+24),(x+cw,y+24),width=.55,color=(0,0,0))
             item=items[start+j]; label=f"{item['dt'].month}/{item['dt'].day}"
@@ -59,6 +67,70 @@ def make_pdf(items):
             box=fitz.Rect(x+5,y+29,x+cw-5,y+ch-5)
             page.insert_image(box,stream=item['png'],keep_proportion=True)
     return out.tobytes(deflate=True)
+
+
+def parse_date(text):
+    cleaned=text.replace('O','0').replace('o','0')
+    m=DATE_KR.search(cleaned) or DATE.search(cleaned)
+    if m:
+        try: return date(*map(int,m.groups()))
+        except ValueError: pass
+    m=DATE_SHORT.search(cleaned)
+    if m:
+        yy,mm,dd=map(int,m.groups()); yy += 2000
+        try: return date(yy,mm,dd)
+        except ValueError: pass
+    return None
+
+
+def crop_receipt(image_bytes):
+    arr=np.frombuffer(image_bytes,np.uint8); image=cv2.imdecode(arr,cv2.IMREAD_COLOR)
+    if image is None: raise ValueError('이미지 파일을 읽을 수 없습니다.')
+    h,w=image.shape[:2]
+    # 가장 큰 사각형 윤곽을 찾아 원근 보정. 못 찾으면 원본 전체를 사용.
+    ratio=min(1.0,1200/max(h,w)); small=cv2.resize(image,None,fx=ratio,fy=ratio) if ratio<1 else image.copy()
+    gray=cv2.cvtColor(small,cv2.COLOR_BGR2GRAY); blur=cv2.GaussianBlur(gray,(5,5),0)
+    edges=cv2.Canny(blur,50,150); edges=cv2.dilate(edges,None,iterations=2)
+    contours,_=cv2.findContours(edges,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+    best=None; best_area=0
+    for c in contours:
+        peri=cv2.arcLength(c,True); approx=cv2.approxPolyDP(c,.02*peri,True)
+        area=cv2.contourArea(c)
+        if len(approx)==4 and area>best_area and area>small.shape[0]*small.shape[1]*.08:
+            best=approx.reshape(4,2); best_area=area
+    if best is not None:
+        pts=best.astype('float32'); s=pts.sum(axis=1); d=np.diff(pts,axis=1).reshape(-1)
+        ordered=np.array([pts[np.argmin(s)],pts[np.argmin(d)],pts[np.argmax(s)],pts[np.argmax(d)]],dtype='float32')
+        tl,tr,br,bl=ordered
+        width=max(np.linalg.norm(br-bl),np.linalg.norm(tr-tl)); height=max(np.linalg.norm(tr-br),np.linalg.norm(tl-bl))
+        dst=np.array([[0,0],[width-1,0],[width-1,height-1],[0,height-1]],dtype='float32')
+        M=cv2.getPerspectiveTransform(ordered,dst); small=cv2.warpPerspective(small,M,(int(width),int(height)))
+    ok,encoded=cv2.imencode('.jpg',small,[int(cv2.IMWRITE_JPEG_QUALITY),94])
+    if not ok: raise ValueError('영수증 이미지를 변환하지 못했습니다.')
+    return encoded.tobytes()
+
+
+def image_to_receipt(data, filename):
+    cropped=crop_receipt(data)
+    pil=Image.open(io.BytesIO(cropped)).convert('RGB')
+    # 한글/영문 숫자 혼합 OCR. 날짜를 못 찾으면 사용자가 직접 수정.
+    text=pytesseract.image_to_string(pil,lang='kor+eng',config='--psm 6')
+    dt=parse_date(text)
+    if dt is None:
+        dt=date.today()
+    png_io=io.BytesIO(); pil.save(png_io,format='PNG')
+    return {'dt':datetime(dt.year,dt.month,dt.day),'png':png_io.getvalue(),'filename':filename,'recognized':parse_date(text) is not None}
+
+
+def pdf_to_receipts(data, filename):
+    doc=fitz.open(stream=data,filetype='pdf'); result=[]
+    try:
+      for page in doc:
+        pix=page.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False)
+        result.append(image_to_receipt(pix.tobytes('png'),filename))
+    finally: doc.close()
+    return result
+
 
 @app.get('/', response_class=HTMLResponse)
 async def home(request: Request): return templates.TemplateResponse('index.html', {'request':request})
@@ -72,14 +144,50 @@ async def upload(files: list[UploadFile] = File(...)):
       try: items.extend(extract_pdf(await f.read()))
       except Exception as e: errors.append(f'{f.filename}: {e}')
     if not items: raise HTTPException(422, detail='\n'.join(errors) or '영수증을 찾지 못했습니다.')
-    items.sort(key=lambda x:x['dt'])
-    job=uuid.uuid4().hex; JOBS[job]=items
+    items.sort(key=lambda x:x['dt']); job=uuid.uuid4().hex; JOBS[job]=items
     return {'job':job,'count':len(items),'total':sum(x['amount'] for x in items),'receipts':[{'date':f"{x['dt'].year}-{x['dt'].month:02d}-{x['dt'].day:02d}",'time':x['dt'].strftime('%H:%M'),'amount':x['amount']} for x in items],'errors':errors}
 
 @app.get('/api/pdf/{job}')
 async def pdf(job:str):
     if job not in JOBS: raise HTTPException(404,'작업이 만료되었거나 없습니다.')
     return Response(make_pdf(JOBS[job]),media_type='application/pdf',headers={'Content-Disposition':'attachment; filename="hipass_receipts.pdf"'})
+
+@app.post('/api/expense/upload')
+async def expense_upload(category: str = Form(...), files: list[UploadFile] = File(...)):
+    if category not in ('meal','fuel'): raise HTTPException(400,'분류가 올바르지 않습니다.')
+    items=[]; errors=[]
+    for f in files:
+      try:
+        data=await f.read(); name=f.filename or 'receipt'
+        if name.lower().endswith('.pdf'): items.extend(pdf_to_receipts(data,name))
+        elif f.content_type and f.content_type.startswith('image/'): items.append(image_to_receipt(data,name))
+        else: errors.append(f'{name}: PDF 또는 이미지 파일만 선택할 수 있어요.')
+      except Exception as e: errors.append(f'{f.filename}: {e}')
+    if not items: raise HTTPException(422,detail='\n'.join(errors) or '영수증을 읽지 못했습니다.')
+    job=uuid.uuid4().hex; EXPENSE_JOBS[job]={'category':category,'items':items}
+    return {'job':job,'count':len(items),'receipts':[{'index':i,'date':x['dt'].strftime('%Y-%m-%d'),'recognized':x['recognized'],'preview':'data:image/png;base64,'+base64.b64encode(x['png']).decode()} for i,x in enumerate(items)],'errors':errors}
+
+@app.post('/api/expense/date/{job}/{index}')
+async def expense_date(job:str,index:int,payload:dict):
+    if job not in EXPENSE_JOBS or index<0 or index>=len(EXPENSE_JOBS[job]['items']): raise HTTPException(404,'영수증을 찾을 수 없습니다.')
+    try: dt=date.fromisoformat(payload.get('date',''))
+    except Exception: raise HTTPException(422,'날짜를 YYYY-MM-DD 형식으로 입력해 주세요.')
+    EXPENSE_JOBS[job]['items'][index]['dt']=datetime(dt.year,dt.month,dt.day)
+    return {'ok':True}
+
+@app.delete('/api/expense/item/{job}/{index}')
+async def expense_delete(job:str,index:int):
+    if job not in EXPENSE_JOBS or index<0 or index>=len(EXPENSE_JOBS[job]['items']): raise HTTPException(404,'영수증을 찾을 수 없습니다.')
+    EXPENSE_JOBS[job]['items'].pop(index)
+    return {'ok':True}
+
+@app.get('/api/expense/pdf/{job}')
+async def expense_pdf(job:str):
+    if job not in EXPENSE_JOBS: raise HTTPException(404,'작업이 만료되었거나 없습니다.')
+    items=sorted(EXPENSE_JOBS[job]['items'],key=lambda x:x['dt'])
+    if not items: raise HTTPException(422,'영수증을 한 장 이상 추가해 주세요.')
+    name='meal_receipts.pdf' if EXPENSE_JOBS[job]['category']=='meal' else 'fuel_receipts.pdf'
+    return Response(make_pdf(items),media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{name}"'})
 
 @app.get('/health')
 async def health(): return {'ok':True}
