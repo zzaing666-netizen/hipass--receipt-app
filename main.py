@@ -44,20 +44,19 @@ def make_pdf(items):
     out=fitz.open()
     fontfile=str(BASE/'static'/'Lato-Light.ttf')
     for start in range(0,len(items),6):
-      # 결과 페이지 크기는 해당 묶음의 첫 영수증이 들어 있던 원본 PDF 페이지 크기를 따릅니다.
+        # A4 용지, 사방 5mm 여백
         W=210*72/25.4; H=297*72/25.4
-        
         page=out.new_page(width=W,height=H); left=5*72/25.4; top=left; cw=(W-2*left)/3; ch=(H-2*top)/2
-      count=min(6,len(items)-start)
-      for j in range(count):
-        row,col=divmod(j,3); x=left+col*cw; y=top+row*ch
-        # 빈 셀은 생성하지 않고 실제 영수증이 있는 셀만 표시
-        page.draw_rect(fitz.Rect(x,y,x+cw,y+ch),width=.55,color=(0,0,0))
-        page.draw_line((x,y+24),(x+cw,y+24),width=.55,color=(0,0,0))
-        item=items[start+j]; label=f"{item['dt'].month}/{item['dt'].day}"
-        font=fitz.Font(fontfile=fontfile); tw=font.text_length(label,fontsize=11)
-        page.insert_text((x+(cw-tw)/2,y+16),label,fontname='DateLight',fontfile=fontfile,fontsize=11,color=(0,0,0))
-        box=fitz.Rect(x+5,y+29,x+cw-5,y+ch-5)
+        count=min(6,len(items)-start)
+        for j in range(count):
+            row,col=divmod(j,3); x=left+col*cw; y=top+row*ch
+            # 빈 셀은 생성하지 않고 실제 영수증이 있는 셀만 표시
+            page.draw_rect(fitz.Rect(x,y,x+cw,y+ch),width=.55,color=(0,0,0))
+            page.draw_line((x,y+24),(x+cw,y+24),width=.55,color=(0,0,0))
+            item=items[start+j]; label=f"{item['dt'].month}/{item['dt'].day}"
+            font=fitz.Font(fontfile=fontfile); tw=font.text_length(label,fontsize=11)
+            page.insert_text((x+(cw-tw)/2,y+16),label,fontname='DateLight',fontfile=fontfile,fontsize=11,color=(0,0,0))
+            box=fitz.Rect(x+5,y+29,x+cw-5,y+ch-5)
         page.insert_image(box,stream=item['png'],keep_proportion=True)
     return out.tobytes(deflate=True)
 
