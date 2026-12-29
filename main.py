@@ -46,6 +46,7 @@ def make_pdf(items):
     for start in range(0,len(items),6):
       # 결과 페이지 크기는 해당 묶음의 첫 영수증이 들어 있던 원본 PDF 페이지 크기를 따릅니다.
         W=210*72/25.4; H=297*72/25.4
+        
         page=out.new_page(width=W,height=H); left=5*72/25.4; top=left; cw=(W-2*left)/3; ch=(H-2*top)/2
       count=min(6,len(items)-start)
       for j in range(count):
